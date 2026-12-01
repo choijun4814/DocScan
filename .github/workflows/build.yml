@@ -1,0 +1,514 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Write project files
+        run: |
+          cat > settings.gradle.kts <<'EOF_0'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "DocScan"
+          include(":app")
+          EOF_0
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_1
+          cat > gradle.properties <<'EOF_2'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_2
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.docscan"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.docscan"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.2")
+              implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
+              implementation("com.google.mlkit:text-recognition-korean:16.0.1")
+          }
+          EOF_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="문서스캔"
+                  android:allowBackup="true"
+                  android:largeHeap="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_4
+          mkdir -p app/src/main/java/com/example/docscan
+          cat > app/src/main/java/com/example/docscan/MainActivity.kt <<'EOF_5'
+          package com.example.docscan
+
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.ImageDecoder
+          import android.graphics.Paint
+          import android.graphics.pdf.PdfDocument
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.HorizontalScrollView
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.IntentSenderRequest
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.widget.doAfterTextChanged
+          import com.google.android.gms.tasks.Tasks
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+          import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+          import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+          import com.google.mlkit.vision.text.Text
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : ComponentActivity() {
+              private var res: GmsDocumentScanningResult? = null
+              private var work: List<Bitmap> = emptyList()
+              private var ocr: List<Text> = emptyList()
+              private val texts = sortedMapOf<Int, String>()
+              private var quality = 1
+              private val maxPx = intArrayOf(1400, 2000, 2800)
+              private val qName = arrayOf("낮음", "보통", "높음")
+              private lateinit var info: TextView
+              private lateinit var thumbs: LinearLayout
+              private lateinit var hit: TextView
+              private lateinit var body: TextView
+              private lateinit var cbSplit: CheckBox
+              private lateinit var cbFinger: CheckBox
+              private lateinit var cbDewarp: CheckBox
+
+              private val launcher = registerForActivityResult(
+                  ActivityResultContracts.StartIntentSenderForResult()
+              ) { r ->
+                  if (r.resultCode == RESULT_OK) {
+                      GmsDocumentScanningResult.fromActivityResultIntent(r.data)?.let {
+                          res = it
+                          invalidate()
+                          showThumbs()
+                          info.text = "${it.pages.orEmpty().size}쪽 스캔됨"
+                          body.text = ""
+                          hit.text = ""
+                      }
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+                  text = t
+                  setOnClickListener { f() }
+              }
+              private fun check(t: String) = CheckBox(this).apply {
+                  text = t
+                  setOnCheckedChangeListener { _, _ -> invalidate() }
+              }
+              private fun invalidate() { work = emptyList(); ocr = emptyList(); texts.clear() }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(40), dp(16), dp(24))
+                  }
+                  root.addView(TextView(this).apply { text = "문서 스캔"; textSize = 24f })
+                  info = TextView(this).apply { text = "스캔 버튼을 눌러 시작하세요"; setPadding(0, dp(8), 0, dp(8)) }
+                  root.addView(info)
+                  root.addView(btn("📷 스캔 시작 (자동 인식·평탄화)") { startScan() })
+                  thumbs = LinearLayout(this)
+                  root.addView(HorizontalScrollView(this).apply { addView(thumbs) })
+                  cbSplit = check("두 페이지 나누기 (책 펼침면)")
+                  cbFinger = check("손가락 지우기")
+                  cbDewarp = check("곡면 보정 (약함)")
+                  root.addView(cbSplit); root.addView(cbFinger); root.addView(cbDewarp)
+                  val qb = btn("PDF 품질: 보통 (2000px)") {}
+                  qb.setOnClickListener {
+                      quality = (quality + 1) % 3
+                      qb.text = "PDF 품질: ${qName[quality]} (${maxPx[quality]}px)"
+                      invalidate()
+                  }
+                  root.addView(qb)
+                  root.addView(btn("처리 시작 (보정 + 글자 인식)") { process { info.text = "처리 완료 ${work.size}쪽" } })
+                  root.addView(btn("검색 가능한 PDF 저장") { save(false) })
+                  root.addView(btn("PDF 공유") { save(true) })
+                  hit = TextView(this)
+                  body = TextView(this).apply { setTextIsSelectable(true) }
+                  root.addView(EditText(this).apply {
+                      hint = "검색어"
+                      inputType = InputType.TYPE_CLASS_TEXT
+                      doAfterTextChanged { search(it?.toString().orEmpty()) }
+                  })
+                  root.addView(hit)
+                  root.addView(btn("글자 복사") { copy() })
+                  root.addView(body)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun startScan() {
+                  val opts = GmsDocumentScannerOptions.Builder()
+                      .setGalleryImportAllowed(true)
+                      .setPageLimit(20)
+                      .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+                      .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+                      .build()
+                  GmsDocumentScanning.getClient(opts).getStartScanIntent(this)
+                      .addOnSuccessListener { launcher.launch(IntentSenderRequest.Builder(it).build()) }
+                      .addOnFailureListener { toast("스캐너를 열 수 없어요: " + it.message) }
+              }
+
+              private fun addThumb(f: ImageView.() -> Unit) = thumbs.addView(ImageView(this).apply {
+                  layoutParams = LinearLayout.LayoutParams(dp(110), dp(150)).apply { rightMargin = dp(8) }
+                  scaleType = ImageView.ScaleType.CENTER_CROP
+                  f()
+              })
+
+              private fun showThumbs() {
+                  thumbs.removeAllViews()
+                  if (work.isNotEmpty()) work.forEach { b -> addThumb { setImageBitmap(b) } }
+                  else res?.pages.orEmpty().forEach { pg -> addThumb { setImageURI(pg.imageUri) } }
+              }
+
+              /* ---------- 처리 파이프라인: 나누기 → 손가락 → 곡면 → OCR ---------- */
+              private fun process(done: () -> Unit) {
+                  val pages = res?.pages.orEmpty()
+                  if (pages.isEmpty()) { toast("먼저 스캔하세요"); return }
+                  val split = cbSplit.isChecked
+                  val finger = cbFinger.isChecked
+                  val warp = cbDewarp.isChecked
+                  val mp = maxPx[quality]
+                  info.text = "처리 중… (시간이 걸려요)"
+                  Thread {
+                      try {
+                          val rec = TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+                          val out = ArrayList<Bitmap>()
+                          pages.forEachIndexed { n, pg ->
+                              val b = load(pg.imageUri, mp)
+                              val parts = if (split) splitBook(b) else listOf(b)
+                              for (p0 in parts) {
+                                  var p = p0
+                                  if (finger) p = removeFingers(p)
+                                  if (warp) p = dewarp(p, Tasks.await(rec.process(InputImage.fromBitmap(p, 0))))
+                                  out.add(p)
+                              }
+                              runOnUiThread { info.text = "처리 중 ${n + 1}/${pages.size}쪽" }
+                          }
+                          val t = out.map { Tasks.await(rec.process(InputImage.fromBitmap(it, 0))) }
+                          work = out
+                          ocr = t
+                          runOnUiThread {
+                              texts.clear()
+                              t.forEachIndexed { i, x -> texts[i] = x.text }
+                              showThumbs()
+                              showText()
+                              done()
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread { info.text = "처리 실패"; toast("처리 실패: " + e.message) }
+                      }
+                  }.start()
+              }
+
+              private fun load(uri: Uri, maxPx: Int): Bitmap =
+                  ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { dec, inf, _ ->
+                      val s = maxPx.toFloat() / maxOf(inf.size.width, inf.size.height)
+                      if (s < 1f) dec.setTargetSize((inf.size.width * s).toInt(), (inf.size.height * s).toInt())
+                      dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
+                  }
+
+              /* 두 페이지 나누기: 가운데 구간에서 가장 어두운 세로줄(책 가운데 홈)을 기준으로 자름 */
+              private fun splitBook(b: Bitmap): List<Bitmap> {
+                  val w = b.width
+                  val h = b.height
+                  if (w < h * 1.1f) return listOf(b)
+                  val px = IntArray(w * h)
+                  b.getPixels(px, 0, w, 0, 0, w, h)
+                  val col = FloatArray(w)
+                  for (x in 0 until w) {
+                      var s = 0L
+                      var y = 0
+                      while (y < h) { val c = px[y * w + x]; s += (c shr 16 and 255) + (c shr 8 and 255) + (c and 255); y += 3 }
+                      col[x] = s.toFloat()
+                  }
+                  val k = maxOf(2, w / 50)
+                  var best = w / 2
+                  var bv = Float.MAX_VALUE
+                  for (x in (w * 0.4f).toInt()..(w * 0.6f).toInt()) {
+                      var s = 0f
+                      for (j in -k..k) s += col[(x + j).coerceIn(0, w - 1)]
+                      if (s < bv) { bv = s; best = x }
+                  }
+                  return listOf(Bitmap.createBitmap(b, 0, 0, best, h), Bitmap.createBitmap(b, best, 0, w - best, h))
+              }
+
+              /* 손가락 지우기: 가장자리에 닿은 살색 덩어리를 종이색으로 덮음 */
+              private fun removeFingers(b: Bitmap): Bitmap {
+                  val w = b.width
+                  val h = b.height
+                  val n = w * h
+                  val px = IntArray(n)
+                  b.getPixels(px, 0, w, 0, 0, w, h)
+                  var rs = 0L; var gs = 0L; var bs = 0L; var cnt = 0
+                  for (i in 0 until n step 7) {
+                      val c = px[i]
+                      val r = c shr 16 and 255; val g = c shr 8 and 255; val bl = c and 255
+                      if (r + g + bl > 560) { rs += r; gs += g; bs += bl; cnt++ }
+                  }
+                  if (cnt < 100) return b
+                  val paper = Color.rgb((rs / cnt).toInt(), (gs / cnt).toInt(), (bs / cnt).toInt())
+                  val skin = BooleanArray(n)
+                  for (i in 0 until n) {
+                      val c = px[i]
+                      val r = c shr 16 and 255; val g = c shr 8 and 255; val bl = c and 255
+                      val y = 0.299f * r + 0.587f * g + 0.114f * bl
+                      val cb = 128 - 0.1687f * r - 0.3313f * g + 0.5f * bl
+                      val cr = 128 + 0.5f * r - 0.4187f * g - 0.0813f * bl
+                      skin[i] = y > 50 && cb in 77f..127f && cr in 135f..173f && r > g
+                  }
+                  val kill = BooleanArray(n)
+                  val seen = BooleanArray(n)
+                  val st = IntArray(n)
+                  val reg = IntArray(n)
+                  for (s0 in 0 until n) {
+                      if (!skin[s0] || seen[s0]) continue
+                      var sp = 0; var rc = 0; var edge = false
+                      st[sp++] = s0; seen[s0] = true
+                      while (sp > 0) {
+                          val q = st[--sp]
+                          reg[rc++] = q
+                          val x = q % w; val y = q / w
+                          if (x == 0 || y == 0 || x == w - 1 || y == h - 1) edge = true
+                          if (x > 0 && skin[q - 1] && !seen[q - 1]) { seen[q - 1] = true; st[sp++] = q - 1 }
+                          if (x < w - 1 && skin[q + 1] && !seen[q + 1]) { seen[q + 1] = true; st[sp++] = q + 1 }
+                          if (y > 0 && skin[q - w] && !seen[q - w]) { seen[q - w] = true; st[sp++] = q - w }
+                          if (y < h - 1 && skin[q + w] && !seen[q + w]) { seen[q + w] = true; st[sp++] = q + w }
+                      }
+                      if (edge && rc > n * 0.003 && rc < n * 0.2) for (k in 0 until rc) kill[reg[k]] = true
+                  }
+                  val d = dilate(kill, w, h, maxOf(3, w / 300))
+                  for (i in 0 until n) if (d[i]) px[i] = paper
+                  return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+              }
+
+              private fun dilate(m: BooleanArray, w: Int, h: Int, r: Int): BooleanArray {
+                  val o = BooleanArray(m.size)
+                  for (y in 0 until h) {
+                      var l = -99999
+                      for (x in 0 until w) { if (m[y * w + x]) l = x; if (x - l <= r) o[y * w + x] = true }
+                      l = 99999
+                      for (x in w - 1 downTo 0) { if (m[y * w + x]) l = x; if (l - x <= r) o[y * w + x] = true }
+                  }
+                  val o2 = BooleanArray(m.size)
+                  for (x in 0 until w) {
+                      var l = -99999
+                      for (y in 0 until h) { if (o[y * w + x]) l = y; if (y - l <= r) o2[y * w + x] = true }
+                      l = 99999
+                      for (y in h - 1 downTo 0) { if (o[y * w + x]) l = y; if (l - y <= r) o2[y * w + x] = true }
+                  }
+                  return o2
+              }
+
+              private fun lerp(a: Int, b: Int, f: Float): Int {
+                  fun ch(s: Int) = ((a shr s and 255) * (1 - f) + (b shr s and 255) * f).toInt()
+                  return Color.rgb(ch(16), ch(8), ch(0))
+              }
+
+              /* 곡면 보정(약함): 글줄 기준선이 휘어진 만큼 세로로 당겨 반듯하게 폄. 가로 눌림은 못 고침 */
+              private fun dewarp(b: Bitmap, t: Text): Bitmap {
+                  val w = b.width
+                  val h = b.height
+                  val order = ArrayList<Triple<Float, FloatArray, FloatArray>>()
+                  for (blk in t.textBlocks) for (ln in blk.lines) {
+                      val pts = ln.elements.mapNotNull { e ->
+                          val c = e.cornerPoints
+                          if (c != null && c.size == 4) Pair((c[2].x + c[3].x) / 2f, (c[2].y + c[3].y) / 2f) else null
+                      }.sortedBy { it.first }
+                      if (pts.size < 3) continue
+                      val xs = FloatArray(pts.size) { pts[it].first }
+                      val ys = FloatArray(pts.size) { i ->
+                          (pts[maxOf(0, i - 1)].second + pts[i].second + pts[minOf(pts.size - 1, i + 1)].second) / 3f
+                      }
+                      order.add(Triple(ys.average().toFloat(), xs, ys))
+                  }
+                  if (order.size < 4) return b
+                  order.sortBy { it.first }
+                  val n = order.size
+                  val lim = 0.05f * h
+                  val d = Array(n) { li ->
+                      val m = order[li].first
+                      val xs = order[li].second
+                      val ys = order[li].third
+                      FloatArray(w) { x ->
+                          val xf = x.toFloat()
+                          val v = when {
+                              xf <= xs[0] -> ys[0]
+                              xf >= xs[xs.size - 1] -> ys[ys.size - 1]
+                              else -> {
+                                  var k = 0
+                                  while (xs[k + 1] < xf) k++
+                                  val f = (xf - xs[k]) / maxOf(1e-3f, xs[k + 1] - xs[k])
+                                  ys[k] * (1 - f) + ys[k + 1] * f
+                              }
+                          }
+                          (v - m).coerceIn(-lim, lim)
+                      }
+                  }
+                  val src = IntArray(w * h)
+                  b.getPixels(src, 0, w, 0, 0, w, h)
+                  val out = IntArray(w * h)
+                  var li = 0
+                  for (y in 0 until h) {
+                      while (li + 1 < n && order[li + 1].first <= y) li++
+                      val a = d[li]
+                      val between = li + 1 < n && y >= order[li].first
+                      val a2 = if (between) d[li + 1] else a
+                      val f = if (between) (y - order[li].first) / maxOf(1f, order[li + 1].first - order[li].first) else 0f
+                      for (x in 0 until w) {
+                          val sy = (y + a[x] * (1 - f) + a2[x] * f).coerceIn(0f, h - 1.001f)
+                          val y0 = sy.toInt()
+                          out[y * w + x] = lerp(src[y0 * w + x], src[minOf(h - 1, y0 + 1) * w + x], sy - y0)
+                      }
+                  }
+                  return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+              }
+
+              /* ---------- 검색 가능한 PDF: 이미지 위에 거의 투명한 글자를 얹음 ---------- */
+              private fun addPage(doc: PdfDocument, b: Bitmap, t: Text, no: Int) {
+                  val pw = 595
+                  val ph = (pw.toFloat() * b.height / b.width).toInt()
+                  val page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, no).create())
+                  val c = page.canvas
+                  val s = pw.toFloat() / b.width
+                  c.scale(s, s)
+                  c.drawBitmap(b, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; alpha = 1 }
+                  for (blk in t.textBlocks) for (ln in blk.lines) {
+                      val r = ln.boundingBox ?: continue
+                      if (ln.text.isBlank() || r.height() < 4) continue
+                      p.textSize = r.height() * 0.8f
+                      p.textScaleX = 1f
+                      val m = p.measureText(ln.text)
+                      if (m > 0f) p.textScaleX = (r.width() / m).coerceIn(0.2f, 5f)
+                      c.drawText(ln.text, r.left.toFloat(), r.bottom - r.height() * 0.2f, p)
+                  }
+                  doc.finishPage(page)
+              }
+
+              private fun save(share: Boolean) {
+                  if (work.isEmpty()) { process { save(share) }; return }
+                  info.text = "PDF 만드는 중…"
+                  Thread {
+                      var out: Uri? = null
+                      try {
+                          val name = "scan_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.KOREA).format(Date()) + ".pdf"
+                          val v = ContentValues().apply {
+                              put(MediaStore.Downloads.DISPLAY_NAME, name)
+                              put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                              put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DocScan")
+                          }
+                          out = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                          val doc = PdfDocument()
+                          work.forEachIndexed { i, b -> addPage(doc, b, ocr[i], i + 1) }
+                          contentResolver.openOutputStream(out!!)!!.use { doc.writeTo(it) }
+                          doc.close()
+                      } catch (e: Throwable) {
+                          runOnUiThread { info.text = "저장 실패"; toast("저장 실패: " + e.message) }
+                          return@Thread
+                      }
+                      val saved = out
+                      runOnUiThread {
+                          info.text = "다운로드/DocScan 폴더에 저장했어요"
+                          if (share && saved != null) {
+                              val s = Intent(Intent.ACTION_SEND).apply {
+                                  type = "application/pdf"
+                                  putExtra(Intent.EXTRA_STREAM, saved)
+                                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              }
+                              startActivity(Intent.createChooser(s, "공유"))
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun showText() {
+                  body.text = texts.entries.joinToString("\n\n") { "[${it.key + 1}쪽]\n${it.value}" }
+              }
+
+              private fun search(q: String) {
+                  if (q.isBlank() || texts.isEmpty()) { hit.text = ""; return }
+                  val pgs = texts.filter { it.value.contains(q, true) }.keys.map { it + 1 }
+                  hit.text = if (pgs.isEmpty()) "찾을 수 없어요" else pgs.joinToString(", ") + "쪽에서 발견"
+              }
+
+              private fun copy() {
+                  val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("scan", body.text))
+                  toast("복사했어요")
+              }
+          }
+          EOF_5
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DocScan-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
