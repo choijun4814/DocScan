@@ -43,6 +43,19 @@ jobs:
             echo "WARNING: docscan.keystore 가 없어서 임시 키를 만들어요."
             keytool -genkeypair -keystore "$PROJ/app/docscan.keystore" -storepass docscan123 -keypass docscan123 -alias docscan -keyalg RSA -keysize 2048 -validity 10950 -dname "CN=DocScan, O=DocScan, C=KR"
           fi
+      - name: Download PaddleOCR Korean models
+        run: |
+          D="$PROJ/app/src/main/assets/ppocr"
+          mkdir -p "$D"
+          B=https://github.com/GreatV/oar-ocr/releases/download/v0.3.0
+          if curl -fL --retry 3 -o "$D/det.onnx" "$B/pp-ocrv5_mobile_det.onnx" \
+            && curl -fL --retry 3 -o "$D/rec.onnx" "$B/korean_pp-ocrv5_mobile_rec.onnx" \
+            && curl -fL --retry 3 -o "$D/dict.txt" "$B/ppocrv5_korean_dict.txt"; then
+            ls -la "$D"
+          else
+            echo "::warning::PaddleOCR 모델 다운로드 실패 - 앱은 구글 ML Kit만 사용해요"
+            rm -rf "$D"
+          fi
       - name: Build number (KST date-time)
         run: |
           echo "STAMP=$(TZ=Asia/Seoul date +%y%m%d-%H%M)" >> $GITHUB_ENV
