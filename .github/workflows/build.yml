@@ -21,15 +21,26 @@ jobs:
         run: |
           F=$(find . -name settings.gradle.kts -not -path "./.git/*" | head -1)
           if [ -z "$F" ]; then
-            echo "settings.gradle.kts 를 찾을 수 없어요. 파일이 올라갔는지 확인하세요."
-            ls -R | head -50
+            echo "zip 파일을 찾아서 풀어요"
+            ls *.zip
+            if [ "$(ls *.zip 2>/dev/null | wc -l)" != "1" ]; then
+              echo "zip 파일이 정확히 1개여야 해요. 나머지는 지워주세요."
+              exit 1
+            fi
+            unzip -o -q *.zip -d _src
+            F=$(find _src -name settings.gradle.kts | head -1)
+          fi
+          if [ -z "$F" ]; then
+            echo "settings.gradle.kts 를 찾을 수 없어요."
+            ls -R | head -60
             exit 1
           fi
           echo "PROJ=$(dirname "$F")" >> $GITHUB_ENV
+          echo "사용할 프로젝트 폴더: $(dirname "$F")"
       - name: Signing key check
         run: |
           if [ ! -f "$PROJ/app/docscan.keystore" ]; then
-            echo "WARNING: docscan.keystore 가 없어서 임시 키를 만들어요. 이 경우 업데이트 설치가 안 될 수 있어요."
+            echo "WARNING: docscan.keystore 가 없어서 임시 키를 만들어요."
             keytool -genkeypair -keystore "$PROJ/app/docscan.keystore" -storepass docscan123 -keypass docscan123 -alias docscan -keyalg RSA -keysize 2048 -validity 10950 -dname "CN=DocScan, O=DocScan, C=KR"
           fi
       - name: Build number (KST date-time)
